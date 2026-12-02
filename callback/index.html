@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Connecting… – Midnight Case Files</title>
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+  <main class="doc">
+    <h1>Connecting…</h1>
+    <p id="msg">Finishing the sign-in on the publishing computer.</p>
+  </main>
+</div>
+<script>
+// Sign-in return page for the channel's private publishing tool (TikTok / Instagram / Google).
+// It only forwards the one-time code to the tool running on the owner's own computer (localhost). Nothing is stored here.
+(function () {
+  var q = location.search || "";
+  if (!/[?&](code|error)=/.test(q)) { document.getElementById("msg").textContent = "Nothing to do here."; return; }
+  location.replace("http://localhost:8000/api/kanal/oauth" + q);
+})();
+</script>
+</body>
+</html>

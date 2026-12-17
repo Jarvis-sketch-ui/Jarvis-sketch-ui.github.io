@@ -1,7 +1,7 @@
 {
   "name": "Homeworker",
   "short_name": "Homeworker",
-  "start_url": "/homeworker/",
+  "start_url": "/homeworker/login/",
   "display": "standalone",
   "background_color": "#000000",
   "theme_color": "#000000",

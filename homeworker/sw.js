@@ -11,7 +11,8 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const url = event.notification.data?.url || '/homeworker/';
+  let url = event.notification.data?.url || '/homeworker/';
+  if (url.startsWith('/') && !url.startsWith('/homeworker')) url = '/homeworker' + url;
   event.waitUntil(clients.matchAll({ type: 'window' }).then((list) => {
     for (const c of list) if ('focus' in c) { c.navigate(url); return c.focus(); }
     return clients.openWindow(url);

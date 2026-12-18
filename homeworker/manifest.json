@@ -3,8 +3,8 @@
   "short_name": "Homeworker",
   "start_url": "/homeworker/",
   "display": "standalone",
-  "background_color": "#0f1115",
-  "theme_color": "#1e40af",
+  "background_color": "#0a0a0b",
+  "theme_color": "#0a0a0b",
   "icons": [
     {
       "src": "/homeworker/icon-192.png",

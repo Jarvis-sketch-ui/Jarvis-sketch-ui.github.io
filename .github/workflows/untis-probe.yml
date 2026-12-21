@@ -1,0 +1,18 @@
+name: untis-probe
+on:
+  push:
+    paths: ['.github/workflows/untis-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p probe
+          { for u in https://ngl-feuerbach.webuntis.com/WebUntis/ https://webuntis.com/; do echo "$u $(curl -s -m 20 -o /dev/null -w '%{http_code}' $u || echo FAIL)"; done; echo "ip $(curl -s https://api.ipify.org)"; date -u; } > probe/result.txt
+          cat probe/result.txt
+          git config user.name probe-bot; git config user.email probe@users.noreply.github.com
+          git add probe/result.txt; git commit -m "probe result"; git push

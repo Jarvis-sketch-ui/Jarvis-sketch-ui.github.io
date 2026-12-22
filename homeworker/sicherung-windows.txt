@@ -1,0 +1,147 @@
+# Homeworker-Sicherung für Windows: legt Hausaufgaben, GoodNotes-Hefte, Bücher und Lernsachen von allein auf deine Festplatte.
+# Einrichten: der Befehl aus der App.     Entfernen: derselbe Befehl mit weg statt des Schlüssels (die Dateien auf der Platte bleiben).
+param([string]$Key = '')
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ordner = Join-Path $env:LOCALAPPDATA 'Homeworker'
+$aufgabe = 'Homeworker Sicherung'
+$server = 'https://hkdbflfjtlwsgopiaoab.supabase.co/functions/v1/extra/sicherung'
+
+if ($Key -eq 'weg') {
+  Unregister-ScheduledTask -TaskName $aufgabe -Confirm:$false -ErrorAction SilentlyContinue
+  foreach ($d in 'sicherung.ps1', 'sicherung.json', 'sicherung.log') { Remove-Item -LiteralPath (Join-Path $ordner $d) -ErrorAction SilentlyContinue }
+  Write-Host 'Die Sicherung ist aus. Was schon auf der Platte liegt, bleibt dort.'
+  return
+}
+if ($Key -notmatch '^[0-9a-f]{48}$') { Write-Host 'Es fehlt der Schlüssel. Kopiere den Befehl noch einmal aus der App.'; return }
+
+$platten = @(Get-CimInstance Win32_LogicalDisk | Where-Object { ($_.DriveType -eq 2 -or $_.DriveType -eq 3) -and $_.Size -gt 0 -and $_.DeviceID -ne $env:SystemDrive })
+if ($platten.Count -eq 0) { Write-Host 'Ich finde keine angesteckte Festplatte. Steck sie an, warte kurz und führe den Befehl noch einmal aus.'; return }
+$platte = $platten[0]
+if ($platten.Count -gt 1) {
+  Write-Host 'Auf welche Platte soll die Sicherung?'
+  for ($i = 0; $i -lt $platten.Count; $i++) { Write-Host ('  {0}) {1} {2} ({3:N0} GB frei)' -f ($i + 1), $platten[$i].DeviceID, $platten[$i].VolumeName, ($platten[$i].FreeSpace / 1e9)) }
+  $n = 0
+  if (-not [int]::TryParse((Read-Host 'Zahl eingeben'), [ref]$n) -or $n -lt 1 -or $n -gt $platten.Count) { Write-Host 'Diese Zahl gibt es nicht.'; return }
+  $platte = $platten[$n - 1]
+}
+$merk = Join-Path ($platte.DeviceID + '\') 'Homeworker\.homeworker'
+try { New-Item -ItemType Directory -Force -Path $merk | Out-Null; [IO.File]::WriteAllText((Join-Path $merk 'probe'), 'x'); Remove-Item -LiteralPath (Join-Path $merk 'probe') }
+catch { Write-Host "Auf $($platte.DeviceID) kann Windows nicht schreiben. Nimm eine andere Platte."; return }
+(Get-Item -LiteralPath $merk -Force).Attributes = 'Hidden, Directory'
+$idDatei = Join-Path $merk 'id'; $id = ''
+if (Test-Path -LiteralPath $idDatei) { $id = [IO.File]::ReadAllText($idDatei).Trim() }
+if ($id -notmatch '^[0-9a-f]{16}$') { $id = [guid]::NewGuid().ToString('N').Substring(0, 16); [IO.File]::WriteAllText($idDatei, "$id`n") }
+
+New-Item -ItemType Directory -Force -Path $ordner | Out-Null
+$mitBom = New-Object System.Text.UTF8Encoding $true
+[IO.File]::WriteAllText((Join-Path $ordner 'sicherung.json'), (@{ url = "$server/$Key"; id = $id } | ConvertTo-Json), $mitBom)
+
+$lauf = @'
+# holt alles Neue und legt es auf die Platte; ist sie nicht angesteckt, passiert nichts
+param([switch]$Jetzt)
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ordner = Join-Path $env:LOCALAPPDATA 'Homeworker'
+$protokoll = Join-Path $ordner 'sicherung.log'
+function Notiz($t) { if ((Test-Path -LiteralPath $protokoll) -and (Get-Item -LiteralPath $protokoll).Length -gt 200000) { Clear-Content -LiteralPath $protokoll }; Add-Content -LiteralPath $protokoll -Encoding UTF8 -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $t) }
+$sperre = New-Object System.Threading.Mutex($false, 'HomeworkerSicherung')
+try { $dran = $sperre.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $dran = $true }
+if (-not $dran) { return }
+$utf8 = New-Object System.Text.UTF8Encoding $false
+$neuDatei = $null; $neuTeil = $null
+try {
+  $k = [IO.File]::ReadAllText((Join-Path $ordner 'sicherung.json')) | ConvertFrom-Json
+  function Melde($werte) { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Method Post -Uri "$($k.url)/stand" -Body $werte | Out-Null } catch { Notiz ('Meldung: ' + $_.Exception.Message) } }
+  $laufwerk = $null
+  foreach ($l in [IO.DriveInfo]::GetDrives()) {
+    if (-not $l.IsReady) { continue }
+    $m = Join-Path $l.RootDirectory.FullName 'Homeworker\.homeworker\id'
+    if ((Test-Path -LiteralPath $m) -and [IO.File]::ReadAllText($m).Trim() -eq $k.id) { $laufwerk = $l; break }
+  }
+  if (-not $laufwerk) { if ($Jetzt) { Write-Host 'Die Platte ist nicht angesteckt.' }; return }
+  $wurzel = Join-Path $laufwerk.RootDirectory.FullName 'Homeworker'; $s = Join-Path $wurzel '.homeworker'
+  $zuletzt = Join-Path $s 'zuletzt'; $standDatei = Join-Path $s 'stand'; $neuDatei = Join-Path $s 'neu.datei'; $neuTeil = Join-Path $s 'neu.teil'
+  # höchstens einmal pro Stunde, außer beim Einrichten
+  if (-not $Jetzt -and (Test-Path -LiteralPath $zuletzt) -and (Get-Item -LiteralPath $zuletzt).LastWriteTime -gt (Get-Date).AddMinutes(-55)) { return }
+
+  # Stand auf der Platte: Schlüssel, Fassung, Pfad
+  $stand = [ordered]@{}
+  if (Test-Path -LiteralPath $standDatei) { foreach ($z in [IO.File]::ReadAllLines($standDatei, $utf8)) { $a = $z.Split("`t"); if ($a.Count -eq 3) { $stand[$a[0]] = @($a[1], $a[2]) } } }
+  $netz = New-Object Net.WebClient
+  $liste = $utf8.GetString($netz.DownloadData($k.url)).Split("`n") | Where-Object { $_ }
+
+  function Hole([string]$schluessel, [int]$teile, [long]$groesse) {
+    $aus = [IO.File]::Create($neuDatei)
+    try {
+      for ($i = 0; $i -lt $teile; $i++) {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 3600 -Uri ("{0}/datei?k={1}&teil={2}" -f $k.url, [uri]::EscapeDataString($schluessel), $i) -OutFile $neuTeil
+        $ein = [IO.File]::OpenRead($neuTeil); try { $ein.CopyTo($aus) } finally { $ein.Dispose() }
+      }
+    } finally { $aus.Dispose() }
+    if ($groesse -gt 0 -and (Get-Item -LiteralPath $neuDatei).Length -ne $groesse) { throw 'unvollständig' }
+  }
+
+  $neu = 0; $fehl = 0; $voll = $false
+  foreach ($zeile in $liste) {
+    $a = $zeile.TrimEnd("`r").Split("`t"); if ($a.Count -ne 6) { continue }
+    $schluessel = $a[0]; $fassung = $a[1]; $groesse = [long]$a[2]; $teile = [int]$a[3]; $aufheben = $a[4] -eq '1'; $rel = $a[5]
+    if ($rel -match '(^|/)\.\.(/|$)' -or $rel -match '^[/\\]' -or $rel -match ':') { continue }
+    $ziel = Join-Path $wurzel ($rel -replace '/', '\')
+    $alt = $stand[$schluessel]
+    if ($alt -and $alt[0] -eq $fassung) {
+      if ($alt[1] -eq $rel -and (Test-Path -LiteralPath $ziel)) { continue }
+      $frueher = Join-Path $wurzel ($alt[1] -replace '/', '\')
+      if ($alt[1] -ne $rel -and (Test-Path -LiteralPath $frueher) -and -not (Test-Path -LiteralPath $ziel)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ziel) | Out-Null; Move-Item -LiteralPath $frueher -Destination $ziel; $stand[$schluessel] = @($fassung, $rel); continue
+      }
+    }
+    if ($laufwerk.AvailableFreeSpace -lt $groesse + 1e9) { Melde @{ fehler = 'voll' }; $voll = $true; break }
+    try {
+      Hole $schluessel $teile $groesse
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ziel) | Out-Null
+      # von Heften bleibt pro Tag eine frühere Fassung liegen (die letzten 30)
+      if ($aufheben -and (Test-Path -LiteralPath $ziel)) {
+        $tag = (Get-Item -LiteralPath $ziel).LastWriteTime
+        if ($tag.Date -ne (Get-Date).Date) {
+          $archiv = Join-Path (Split-Path -Parent $ziel) 'Frühere Stände'; $name = [IO.Path]::GetFileNameWithoutExtension($ziel) + ' vom '
+          New-Item -ItemType Directory -Force -Path $archiv | Out-Null
+          Move-Item -LiteralPath $ziel -Destination (Join-Path $archiv ('{0}{1:yyyy-MM-dd}.goodnotes' -f $name, $tag)) -Force
+          Get-ChildItem -LiteralPath $archiv -File | Where-Object { $_.Name.StartsWith($name) } | Sort-Object Name -Descending | Select-Object -Skip 30 | Remove-Item
+        }
+      }
+      Move-Item -LiteralPath $neuDatei -Destination $ziel -Force
+      $stand[$schluessel] = @($fassung, $rel); $neu++
+      if ($schluessel.StartsWith('heft/')) { Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Method Post -Uri "$($k.url)/heft" -Body @{ id = $schluessel; etag = $fassung } | Out-Null }
+      if ($neu % 25 -eq 0) { [IO.File]::WriteAllLines($standDatei, [string[]]@($stand.Keys | ForEach-Object { "$_`t$($stand[$_][0])`t$($stand[$_][1])" }), $utf8) }
+    } catch { $fehl++; Notiz "nicht geholt: $rel ($($_.Exception.Message))"; if ($fehl -ge 8) { break } }
+  }
+  [IO.File]::WriteAllLines($standDatei, [string[]]@($stand.Keys | ForEach-Object { "$_`t$($stand[$_][0])`t$($stand[$_][1])" }), $utf8)
+  if ($fehl -eq 0 -and -not $voll) { [IO.File]::WriteAllText($zuletzt, '') }
+  if (-not $voll) {
+    $bytes = (Get-ChildItem -LiteralPath $wurzel -Recurse -File -Force | Measure-Object -Property Length -Sum).Sum
+    $name = $laufwerk.VolumeLabel; if (-not $name) { $name = $laufwerk.Name.TrimEnd('\') }
+    Melde @{ platte = $name; dateien = $stand.Count; neu = $neu; bytes = $bytes; frei = $laufwerk.AvailableFreeSpace }
+  }
+  if ($Jetzt) { Write-Host "$neu neue Dateien gesichert."; if ($fehl) { Write-Host "$fehl haben nicht geklappt, sie kommen beim nächsten Mal." }; if ($voll) { Write-Host 'Die Platte ist voll.' } }
+} catch { Notiz ('Fehler: ' + $_.Exception.Message); if ($Jetzt) { Write-Host ('Das hat nicht geklappt: ' + $_.Exception.Message) } }
+finally {
+  foreach ($f in $neuDatei, $neuTeil) { if ($f -and (Test-Path -LiteralPath $f)) { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue } }
+  $sperre.ReleaseMutex()
+}
+'@
+$skript = Join-Path $ordner 'sicherung.ps1'
+[IO.File]::WriteAllText($skript, $lauf, $mitBom)
+
+try { $antwort = Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri "$server/$Key" } catch { $antwort = $null }
+if (-not $antwort -or $antwort.StatusCode -ne 200) { Write-Host 'Der Schlüssel stimmt nicht oder das Internet fehlt. Kopiere den Befehl noch einmal aus der App.'; return }
+Write-Host "Die erste Sicherung auf $($platte.DeviceID) läuft. Das kann ein paar Minuten dauern ..."
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $skript -Jetzt
+
+# im Hintergrund nachsehen, ohne dass ein Fenster aufgeht
+$was = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument ('--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $skript)
+$wann = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(10) -RepetitionInterval (New-TimeSpan -Minutes 10)
+$wie = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+Register-ScheduledTask -TaskName $aufgabe -Action $was -Trigger $wann -Settings $wie -Description 'Sichert Homeworker auf die eigene Festplatte' -Force | Out-Null
+Write-Host ''
+Write-Host 'Fertig. Ab jetzt sichert Homeworker von allein, sobald die Platte angesteckt ist.'

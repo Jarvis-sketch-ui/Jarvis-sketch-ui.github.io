@@ -1,0 +1,143 @@
+# Homeworker-Drucker für Windows: druckt fertige Hausaufgaben von allein. Braucht keine Zusatzprogramme.
+# Einrichten: der Befehl aus der App.     Entfernen: derselbe Befehl mit weg statt des Schlüssels.
+param([string]$Key = '')
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ordner = Join-Path $env:LOCALAPPDATA 'Homeworker'
+$aufgabe = 'Homeworker Drucker'
+$server = 'https://hkdbflfjtlwsgopiaoab.supabase.co/functions/v1/mcp/print'
+
+if ($Key -eq 'weg') {
+  Unregister-ScheduledTask -TaskName $aufgabe -Confirm:$false -ErrorAction SilentlyContinue
+  foreach ($d in 'drucker.ps1', 'drucker.json', 'gedruckt.txt', 'drucker.log') { Remove-Item -LiteralPath (Join-Path $ordner $d) -ErrorAction SilentlyContinue }
+  Write-Host 'Homeworker druckt auf diesem Computer nicht mehr.'
+  return
+}
+if ($Key -notmatch '^[A-Za-z0-9_-]{8,}$') { Write-Host 'Es fehlt der Schlüssel. Kopiere den Befehl noch einmal aus der App.'; return }
+
+$alle = @(Get-CimInstance Win32_Printer | Where-Object { $_.Name -notmatch 'PDF|XPS|OneNote|Fax' } | Sort-Object Default -Descending)
+if ($alle.Count -eq 0) { Write-Host 'Auf diesem Computer ist kein Drucker eingerichtet. Füge ihn in den Einstellungen unter Drucker und Scanner hinzu und führe den Befehl noch einmal aus.'; return }
+$drucker = $alle[0].Name
+if ($alle.Count -gt 1) {
+  Write-Host 'Welcher Drucker soll es sein?'
+  for ($i = 0; $i -lt $alle.Count; $i++) { Write-Host ('  {0}) {1}' -f ($i + 1), $alle[$i].Name) }
+  $n = 0
+  if (-not [int]::TryParse((Read-Host 'Zahl eingeben'), [ref]$n) -or $n -lt 1 -or $n -gt $alle.Count) { Write-Host 'Diese Zahl gibt es nicht.'; return }
+  $drucker = $alle[$n - 1].Name
+}
+
+New-Item -ItemType Directory -Force -Path $ordner | Out-Null
+$mitBom = New-Object System.Text.UTF8Encoding $true
+[IO.File]::WriteAllText((Join-Path $ordner 'drucker.json'), (@{ url = "$server/$Key"; drucker = $drucker } | ConvertTo-Json), $mitBom)
+
+$lauf = @'
+# holt fertige Seiten und druckt sie in bester Qualität
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ordner = Join-Path $env:LOCALAPPDATA 'Homeworker'
+$protokoll = Join-Path $ordner 'drucker.log'
+function Notiz($t) { if ((Test-Path -LiteralPath $protokoll) -and (Get-Item -LiteralPath $protokoll).Length -gt 100000) { Clear-Content -LiteralPath $protokoll }; Add-Content -LiteralPath $protokoll -Encoding UTF8 -Value ('{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $t) }
+$sperre = New-Object System.Threading.Mutex($false, 'HomeworkerDrucker')
+try { $dran = $sperre.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $dran = $true }
+if (-not $dran) { return }
+$tmp = Join-Path $env:TEMP ('homeworker-' + [guid]::NewGuid().ToString('N'))
+try {
+  $k = [IO.File]::ReadAllText((Join-Path $ordner 'drucker.json')) | ConvertFrom-Json
+  Add-Type -AssemblyName System.Drawing
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  [void][Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
+  [void][Windows.Storage.Streams.InMemoryRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime]
+  [void][Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime]
+  [void][Windows.Data.Pdf.PdfPageRenderOptions,Windows.Data.Pdf,ContentType=WindowsRuntime]
+  $methoden = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 }
+  $mitWert = @($methoden | Where-Object { $_.IsGenericMethod -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+  $ohneWert = @($methoden | Where-Object { -not $_.IsGenericMethod -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction' })[0]
+  function Warte($vorgang, [type]$typ) { $t = $mitWert.MakeGenericMethod($typ).Invoke($null, @($vorgang)); $t.Wait(); $t.Result }
+  function WarteNur($vorgang) { $ohneWert.Invoke($null, @($vorgang)).Wait() }
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+  # PDF-Seiten mit 600 Punkten pro Zoll als Bilder (Windows kann das selbst)
+  function Bilder([string]$pdf) {
+    $datei = Warte ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdf)) ([Windows.Storage.StorageFile])
+    $dok = Warte ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($datei)) ([Windows.Data.Pdf.PdfDocument])
+    for ($i = 0; $i -lt $dok.PageCount; $i++) {
+      $seite = $dok.GetPage($i)
+      $strom = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+      $wahl = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+      $wahl.DestinationWidth = [uint32]4960
+      WarteNur ($seite.RenderToStreamAsync($strom, $wahl))
+      $ziel = Join-Path $tmp ("seite-$i.png")
+      try { $lese = [System.IO.WindowsRuntimeStreamExtensions]::AsStream($strom) }
+      catch { $lese = @([System.IO.WindowsRuntimeStreamExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsStream' -and $_.GetParameters().Count -eq 1 })[0].Invoke($null, @($strom)) }
+      $lese.Position = 0
+      $schreib = [IO.File]::Create($ziel)
+      try { $lese.CopyTo($schreib) } finally { $schreib.Dispose(); $lese.Dispose(); $strom.Dispose(); $seite.Dispose() }
+      $ziel
+    }
+  }
+  function Drucke([string[]]$bilder) {
+    $script:rest = New-Object System.Collections.Queue; foreach ($b in $bilder) { $script:rest.Enqueue($b) }
+    $d = New-Object System.Drawing.Printing.PrintDocument
+    $d.DocumentName = 'Homeworker'
+    $d.PrinterSettings.PrinterName = $k.drucker
+    if (-not $d.PrinterSettings.IsValid) { throw "Drucker nicht gefunden: $($k.drucker)" }
+    $d.PrintController = New-Object System.Drawing.Printing.StandardPrintController
+    $d.PrinterSettings.Copies = 1
+    if ($d.PrinterSettings.CanDuplex) { $d.PrinterSettings.Duplex = [System.Drawing.Printing.Duplex]::Simplex }
+    $a4 = @($d.PrinterSettings.PaperSizes | Where-Object { $_.Kind -eq [System.Drawing.Printing.PaperKind]::A4 -or $_.PaperName -match '^A4\b' })[0]
+    if ($a4) { $d.DefaultPageSettings.PaperSize = $a4 }
+    $fein = @($d.PrinterSettings.PrinterResolutions | Sort-Object { [Math]::Max($_.X, 0) } -Descending)[0]
+    if ($fein) { $d.DefaultPageSettings.PrinterResolution = $fein }
+    $d.DefaultPageSettings.Landscape = $false
+    $d.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(0, 0, 0, 0)
+    $d.OriginAtMargins = $false
+    $d.add_PrintPage({
+      param($von, $e)
+      $bild = [System.Drawing.Image]::FromFile($script:rest.Dequeue())
+      try {
+        # Seite in echter Größe: der nicht bedruckbare Rand des Druckers wird abgezogen, nichts wird verkleinert
+        $e.Graphics.PageUnit = [System.Drawing.GraphicsUnit]::Millimeter
+        $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $x = [single](-0.254 * $e.PageSettings.HardMarginX); $y = [single](-0.254 * $e.PageSettings.HardMarginY)
+        $e.Graphics.DrawImage($bild, (New-Object System.Drawing.RectangleF($x, $y, [single]210, [single]297)))
+      } finally { $bild.Dispose() }
+      $e.HasMorePages = $script:rest.Count -gt 0
+    })
+    try { $d.Print() } finally { $d.Dispose() }
+  }
+
+  $merk = Join-Path $ordner 'gedruckt.txt'; if (-not (Test-Path -LiteralPath $merk)) { New-Item -ItemType File -Path $merk | Out-Null }
+  $pdf = Join-Path $tmp 'seite.pdf'
+  for ($n = 0; $n -lt 30; $n++) {
+    $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 90 -Uri $k.url -OutFile $pdf -PassThru
+    if ($r.StatusCode -ne 200) { break }
+    $auftrag = [string]@($r.Headers['X-Job'])[0]
+    if ($auftrag -notmatch '^[A-Za-z0-9:_-]+$') { break }
+    # schon gedruckt, nur die Bestätigung ging verloren: nicht doppelt drucken
+    if (@(Get-Content -LiteralPath $merk) -notcontains $auftrag) {
+      Drucke @(Bilder $pdf)
+      Add-Content -LiteralPath $merk -Value $auftrag
+      Notiz "gedruckt: $auftrag"
+    }
+    Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri ($k.url + '?ok=' + [uri]::EscapeDataString($auftrag)) | Out-Null
+  }
+} catch { Notiz ('Fehler: ' + $_.Exception.Message) }
+finally {
+  if ($tmp -and (Test-Path -LiteralPath $tmp)) { Get-ChildItem -LiteralPath $tmp -File | Remove-Item -ErrorAction SilentlyContinue; Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+  $sperre.ReleaseMutex()
+}
+'@
+$skript = Join-Path $ordner 'drucker.ps1'
+[IO.File]::WriteAllText($skript, $lauf, $mitBom)
+
+try { $antwort = Invoke-WebRequest -UseBasicParsing -TimeoutSec 40 -Uri "$server/$Key`?ok=hallo" } catch { $antwort = $null }
+if (-not $antwort -or $antwort.StatusCode -ne 200) { Write-Host 'Der Schlüssel stimmt nicht oder das Internet fehlt. Kopiere den Befehl noch einmal aus der App.'; return }
+
+# alle 3 Minuten im Hintergrund nachsehen, ohne dass ein Fenster aufgeht
+$was = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument ('--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $skript)
+$wann = New-ScheduledTaskTrigger -Once -At (Get-Date).AddSeconds(20) -RepetitionInterval (New-TimeSpan -Minutes 3)
+$wie = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
+Register-ScheduledTask -TaskName $aufgabe -Action $was -Trigger $wann -Settings $wie -Description 'Druckt fertige Hausaufgaben aus Homeworker' -Force | Out-Null
+Write-Host ''
+Write-Host "Fertig. Homeworker druckt ab jetzt von allein auf: $drucker"
+Write-Host 'Mach jetzt in der App mit dem Testblatt weiter.'
